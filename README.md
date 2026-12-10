@@ -65,6 +65,14 @@
 
 ## 开始使用
 
+通过 Homebrew 一行安装（自动匹配 Apple 芯片 / Intel）：
+
+```bash
+brew install --cask joeseesun/tap/qiaomu-kindle
+```
+
+或手动下载安装：
+
 1. 从 [Releases](https://github.com/joeseesun/kindle-push-macos/releases/latest) 下载应用，放入“应用程序”。不用再装别的，Python 和 Pandoc 都在应用里。
 2. 在应用里点「添加 Kindle」：插 USB 写入接收配置，再在 Wi-Fi 里一键配对（详见[首次配置](docs/SETUP.md)）。发布包不包含任何人的密钥，不能跳过这一步。
 3. 打开 **乔木 Kindle 助手**，拖入文章，点 **发送到 Kindle**。
