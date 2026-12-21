@@ -1,4 +1,5 @@
 import base64
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,9 +20,10 @@ class BookInfoTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.patch = patch.object(bookinfo, 'COVERS', self.root / 'covers'); self.patch.start()
+        self.names = patch.object(bookinfo, 'NAMES_CACHE', self.root / 'book-info-names.json'); self.names.start()
 
     def tearDown(self):
-        self.patch.stop(); self.temp.cleanup()
+        self.patch.stop(); self.names.stop(); self.temp.cleanup()
 
     def test_epub_title_author_and_cover(self):
         book = self.root / 'Diamond Age (Stephenson Neal) (z-library.sk, 1lib.sk, z-lib.sk).epub'
@@ -50,6 +52,21 @@ class BookInfoTests(unittest.TestCase):
         self.assertEqual(bookinfo.info(broken)['title'], 'Diamond Age (Stephenson Neal)')
         note = self.root / 'note.md'; note.write_text('---\ntitle: 慢读\nauthor: 乔木\n---\n# 别的')
         self.assertEqual((bookinfo.info(note)['title'], bookinfo.info(note)['author']), ('慢读', '乔木'))
+
+    def test_a_renamed_file_keeps_its_new_name(self):
+        book = self.root / 'old.epub'
+        with zipfile.ZipFile(book, 'w') as z:
+            z.writestr('mimetype', 'application/epub+zip')
+            z.writestr('META-INF/container.xml', '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                                                  '<rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')
+            z.writestr('OEBPS/content.opf', OPF); z.writestr('OEBPS/img/cover.png', PNG)
+        self.assertEqual(bookinfo.info(book)['title'], '钻石年代')
+        renamed = self.root / '新名字.epub'; book.rename(renamed)
+        self.assertEqual(bookinfo.info(renamed)['title'], '新名字')
+        self.assertEqual(bookinfo.info(renamed)['title'], '新名字')
+        stat = renamed.stat()
+        os.utime(renamed, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        self.assertEqual(bookinfo.info(renamed)['title'], '钻石年代')
 
     def test_remaining_time_text(self):
         self.assertEqual(tr.remaining_seconds('6:10:27'), 22227)

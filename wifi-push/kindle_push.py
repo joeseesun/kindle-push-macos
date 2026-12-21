@@ -2,6 +2,7 @@
 """Local article/ebook → EPUB (or native KOReader format) → key-authenticated Kindle transfer."""
 import argparse
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -13,11 +14,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from html import escape
 from markdown_support import prepare_markdown, vault_root
 import names
 from urllib.parse import quote, unquote
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape as xml_escape, unescape as xml_unescape
 
 DATA = Path.home() / 'Library/Application Support/KindlePush'
 CONFIG = DATA / 'config.json'
@@ -58,6 +62,67 @@ def validate_epub(path):
                 raise ValueError('EPUB 结构或内容校验失败：' + path.name)
     except (zipfile.BadZipFile, KeyError) as error:
         raise ValueError('不是有效的 EPUB 文件：' + path.name) from error
+
+
+CONTAINER = {'c': 'urn:oasis:names:tc:opendocument:xmlns:container'}
+TITLE_TEXT = re.compile(rb'<((?:[A-Za-z_][\w.-]*:)?title)\b([^>]*)>(.*?)</\1\s*>', re.S)
+META_TITLE = re.compile(rb'(<meta\b[^>]*\bproperty=["\']dcterms:title["\'][^>]*>)(.*?)(</meta\s*>)', re.S)
+MODIFIED = re.compile(rb'(<meta\b[^>]*\bproperty=["\']dcterms:modified["\'][^>]*>)(.*?)(</meta\s*>)', re.S)
+
+
+def _retitle_opf(opf, title):
+    """Replace the title written inside the book; reports whether anything changed."""
+    changed = False
+    encoded = xml_escape(title).encode('utf-8')
+    match = TITLE_TEXT.search(opf)
+    if match and xml_unescape(match.group(3).decode('utf-8', 'replace')).strip() != title:
+        opf = opf[:match.start(3)] + encoded + opf[match.end(3):]
+        changed = True
+    meta = META_TITLE.search(opf)
+    if meta and xml_unescape(meta.group(2).decode('utf-8', 'replace')).strip() != title:
+        opf = opf[:meta.start(2)] + encoded + opf[meta.end(2):]
+        changed = True
+    if changed:
+        modified = MODIFIED.search(opf)
+        if modified:
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()).encode()
+            opf = opf[:modified.start(2)] + stamp + opf[modified.end(2):]
+    return opf, changed
+
+
+def retitle_epub(content, title):
+    """Match the book's own title to the file name, so readers show the name the user sees.
+
+    A renamed EPUB keeps the title stored inside it; KOReader's cover view, history and book
+    info show that stored title, not the file name. Only the copy being sent is rewritten;
+    the user's original file is left alone. Any problem returns the bytes unchanged.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as book:
+            container = ElementTree.fromstring(book.read('META-INF/container.xml'))
+            rootfile = container.find('.//c:rootfile', CONTAINER)
+            opf_path = rootfile.get('full-path')
+            opf = book.read(opf_path)
+            new_opf, changed = _retitle_opf(opf, title)
+            if not changed:
+                return content
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, 'w') as out:
+                infos = book.infolist()
+                if any(info.filename == 'mimetype' for info in infos):
+                    out.writestr(zipfile.ZipInfo('mimetype'), book.read('mimetype'),
+                                 compress_type=zipfile.ZIP_STORED)
+                for info in infos:
+                    if info.filename == 'mimetype':
+                        continue
+                    out.writestr(info, new_opf if info.filename == opf_path else book.read(info.filename))
+            result = buffer.getvalue()
+        with zipfile.ZipFile(io.BytesIO(result)) as check:
+            if check.testzip() is not None or check.read('mimetype').strip() != b'application/epub+zip':
+                return content
+        return result
+    except (zipfile.BadZipFile, KeyError, ElementTree.ParseError, OSError, AttributeError, TypeError):
+        return content
 
 
 def decode_text(data):
@@ -215,17 +280,32 @@ def convert(source):
     source = source.expanduser().resolve(strict=True)
     OUT.mkdir(parents=True, exist_ok=True)
     suffix = extension(source)
+    # A clean, stable per-source name: repeated sends replace that article, without clutter.
+    title = names.tidy(names.file_stem(source, extension(source)), smart=False)[:60].strip() or '文章'
     # Already one of our own files (a translation added back to the list): send it as it is.
     # Copying it would only make `title 2` next to itself.
     # (.azw3 still goes through: it is sent under the name .azw.)
     if source.parent == OUT.resolve() and suffix != '.azw3' and (suffix == '.epub' or suffix in NATIVE):
-        converted_content(source, suffix)
+        content, suffix = converted_content(source, suffix)
+        if suffix == '.epub':
+            # A translation or earlier send: its stored title should match the name it has here.
+            retitled = retitle_epub(content, source.stem)
+            if retitled != content:
+                with tempfile.NamedTemporaryFile(dir=source.parent, suffix=suffix, delete=False) as handle:
+                    handle.write(retitled)
+                    temporary = Path(handle.name)
+                try:
+                    shutil.copymode(source, temporary)
+                    temporary.replace(source)
+                finally:
+                    temporary.unlink(missing_ok=True)
         return source
     content, suffix = converted_content(source, suffix)
-    # A clean, stable per-source name: repeated sends replace that article, without clutter.
-    title = names.tidy(names.file_stem(source, extension(source)), smart=False)[:60].strip() or '文章'
     # KOReader registers KF8 books as .azw only; the bytes are the same.
     output = names.unique_output(OUT, title, '.azw' if suffix == '.azw3' else suffix, str(source))
+    if extension(source) == '.epub' and suffix == '.epub':
+        # The name under the cover on the Kindle: the same one this file has here, after any rename.
+        content = retitle_epub(content, output.stem)
     if len(content) > 100 * 1024 * 1024:
         raise ValueError('文件超过 100 MB，请压缩后再发送。')
     with tempfile.NamedTemporaryFile(dir=OUT, suffix=suffix, delete=False) as handle:
