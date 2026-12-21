@@ -27,6 +27,22 @@ class ConversionTests(unittest.TestCase):
     def image(self, path):
         path.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6N1sAAAAASUVORK5CYII='))
 
+    def epub(self, path, title):
+        opf = ('<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">'
+               f'<metadata><dc:title>{title}</dc:title><meta property="dcterms:title">{title}</meta></metadata>'
+               '<manifest/><spine/></package>')
+        with zipfile.ZipFile(path, 'w') as book:
+            book.writestr('mimetype', 'application/epub+zip')
+            book.writestr('META-INF/container.xml', '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                                                    '<rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')
+            book.writestr('OEBPS/content.opf', opf)
+        return path
+
+    def epub_title(self, path):
+        with zipfile.ZipFile(path) as book:
+            opf = book.read('OEBPS/content.opf').decode()
+        return re.search(r'<dc:title>(.*?)</dc:title>', opf, re.S).group(1)
+
     def test_metadata_tables_tasks_footnotes_images_and_styles(self):
         self.image(self.root / '附件/图 片.png')
         self.note.write_text('''---
@@ -118,6 +134,27 @@ lang: zh-CN
         fake = self.root / 'fake.epub'; fake.write_text('not a zip')
         with self.assertRaisesRegex(ValueError, '有效'):
             kp.convert(fake)
+
+    def test_epub_title_follows_the_file_name(self):
+        book = self.epub(self.root / '新书名.epub', '旧书名')
+        output = kp.convert(book)
+        self.assertEqual(output.name, '新书名.epub')
+        self.assertEqual(self.epub_title(output), '新书名')
+        self.assertEqual(self.epub_title(book), '旧书名')  # the original is untouched
+
+    def test_epub_title_is_not_rewritten_when_it_already_matches(self):
+        book = self.epub(self.root / '同名.epub', '同名')
+        self.assertEqual(kp.convert(book).read_bytes(), book.read_bytes())
+
+    def test_epub_title_is_escaped(self):
+        book = self.epub(self.root / 'A & B.epub', '旧')
+        self.assertEqual(self.epub_title(kp.convert(book)), 'A &amp; B')
+
+    def test_epub_dcterms_title_follows_the_file_name(self):
+        book = self.epub(self.root / '新书名.epub', '旧书名')
+        with zipfile.ZipFile(kp.convert(book)) as output:
+            opf = output.read('OEBPS/content.opf').decode()
+        self.assertIn('<meta property="dcterms:title">新书名</meta>', opf)
 
     def epub_text(self, path):
         with zipfile.ZipFile(path) as book:
