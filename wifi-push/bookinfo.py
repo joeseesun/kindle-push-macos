@@ -1,5 +1,7 @@
 """Title, author and cover for the article list. Reads only the chosen file; covers are cached on this Mac."""
+import fcntl
 import hashlib
+import json
 import posixpath
 import re
 import zipfile
@@ -89,6 +91,46 @@ def markdown_info(source):
             'author': fields.get('author', ''), 'cover': None}
 
 
+NAMES_CACHE = kp.DATA / 'book-info-names.json'
+
+
+def kept_title(source, title):
+    """The title to show: a rename should not be undone by the title stored in the book.
+
+    The app rereads a book's info right after renaming it. The same file (same inode) now has
+    a different name; remembering what was shown keeps the new name, while a changed file
+    starts over from the title inside the book.
+    """
+    try:
+        stat = source.stat()
+        key = f'{stat.st_dev}:{stat.st_ino}'
+        with open(NAMES_CACHE.with_suffix('.lock'), 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                cache = json.loads(NAMES_CACHE.read_text())
+            except (OSError, ValueError):
+                cache = {}
+            seen = cache.get(key)
+            same = bool(seen and seen.get('size') == stat.st_size and seen.get('mtime') == stat.st_mtime_ns)
+            if same and seen.get('name') != source.name and seen.get('title') == title:
+                shown = source.stem
+            elif same:
+                shown = seen.get('shown') or title
+            else:
+                shown = title
+            cache[key] = {'name': source.name, 'title': title, 'shown': '' if shown == title else shown,
+                          'size': stat.st_size, 'mtime': stat.st_mtime_ns}
+            if len(cache) > 2000:
+                for old in sorted(cache, key=lambda k: cache[k].get('mtime', 0))[:len(cache) - 2000]:
+                    cache.pop(old, None)
+            temp = NAMES_CACHE.with_suffix('.tmp')
+            temp.write_text(json.dumps(cache, ensure_ascii=False))
+            temp.replace(NAMES_CACHE)
+        return shown
+    except (OSError, ValueError):
+        return title
+
+
 def info(path):
     source = Path(path).expanduser().resolve(strict=True)
     suffix = kp.extension(source)
@@ -104,6 +146,8 @@ def info(path):
         pass  # Fall back to the cleaned file name; a broken book is reported when it is sent.
     stem = source.name[:-len(suffix)] if source.name.lower().endswith(suffix) else source.stem
     result['title'] = result['title'] or names.tidy(stem, smart=False)
+    if suffix == '.epub':
+        result['title'] = kept_title(source, result['title'])
     # '' means unknown. MOBI/AZW text is only readable through Calibre, so it stays unknown.
     result['language'] = ''
     result['translatable'] = kp.translatable(source)
